@@ -63,7 +63,7 @@ def run_cycle(
     targets = list(group_map.keys()) if group_map else [f"{GROUP_PREFIX}{k}" for k in profiles.keys()]
 
     for name in sorted(targets):
-        gk = name[len(GROUP_PREFIX):]
+        gk = name.split("-")[-1]
         p = profiles.get(gk)
         if not p:
             continue
@@ -75,7 +75,7 @@ def run_cycle(
         running_cnt = int(((g.get("current_state") or {}).get("instance_status_counts") or {}).get("running_count", 0)) if g else 0
 
         decision = "KEEP"
-        if ratio < stop_ratio and status in ("running", "deploying", "pending"):
+        if ratio < stop_ratio and status in ("running", "deploying"):
             decision = "STOP"
             if not dry_run and client is not None:
                 client.stop_container_group(name)

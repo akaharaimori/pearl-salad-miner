@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     SaladClient,
     fetch_live_pearl_metrics,
+    http_json,
     load_env,
     load_gpu_profiles,
     match_gpu_class_id,
@@ -78,9 +79,10 @@ def cmd_list_gpu_classes(_args: argparse.Namespace) -> None:
     print(f"Found {len(classes)} GPU classes in org '{client.org}':\n")
     for gc in classes:
         prices = {p.get("priority"): p.get("price") for p in (gc.get("prices") or []) if isinstance(p, dict)}
+        batch_p = prices.get("batch") or prices.get("lowest") or "n/a"
         print(
             f"  {gc.get('name', ''):28s} | id={gc.get('id')} | "
-            f"lowest={prices.get('lowest', 'n/a')} low={prices.get('low', 'n/a')} high={prices.get('high', 'n/a')}"
+            f"batch={batch_p} low={prices.get('low', 'n/a')} high={prices.get('high', 'n/a')}"
         )
 
     print("\nAuto-matched profiles (config/gpu_profiles.json):")
@@ -96,6 +98,45 @@ def cmd_quotas(_args: argparse.Namespace) -> None:
     client = SaladClient()
     q = client.get_quotas()
     print(json.dumps(q, indent=2))
+
+
+def cmd_avail(_args: argparse.Namespace) -> None:
+    load_env()
+    client = SaladClient()
+    profiles = load_gpu_profiles()
+    classes = client.list_gpu_classes()
+    m = fetch_live_pearl_metrics()
+    net_factor = float(os.getenv("NET_PAYOUT_FACTOR", "0.98"))
+    rev_th_hr = m["rev_per_th_hr_gross"] * net_factor
+
+    print(f"Live Pearl: Price=${m['prl_price_usd'] or 0:.3f} | Net=${rev_th_hr:.5f}/TH/hr\n")
+    print(
+        f"{'Key':14s} | {'GPU':17s} | {'Batch$':>6s} | {'KrigRev':>7s} | {'ROI':>5s} | "
+        f"{'BatchAv':>7s} | {'LowAv':>5s} | {'HighAv':>6s}"
+    )
+    print("-" * 86)
+    tot_b = 0
+    for key, p in sorted(profiles.items(), key=lambda kv: (kv[1]["priority_rank"], kv[0])):
+        gc = match_gpu_class_id(p, classes)
+        if not gc:
+            continue
+        pr = {x.get("priority"): float(x.get("price")) for x in (gc.get("prices") or []) if x.get("price") is not None}
+        bp = pr.get("batch") or p["lowest_cost_hr"]
+        av = http_json(
+            client._org_url("/availability/sce-gpu-availability"),
+            method="POST",
+            payload={"gpu_classes": [gc["id"]], "cpu": 1, "memory": 2048},
+            headers=client._headers(),
+        )
+        ba = int(av.get("available_gpu_batch", 0))
+        la = int(av.get("available_gpu_low", 0))
+        ha = int(av.get("available_gpu_high", 0))
+        rev = p["krig_ths"] * rev_th_hr
+        roi = ((rev - bp) / bp) * 100.0
+        tot_b += ba
+        print(f"{key:14s} | {p['display_name']:17s} | ${bp:5.3f} | ${rev:6.3f} | {roi:+4.0f}% | {ba:7d} | {la:5d} | {ha:6d}")
+    print("-" * 86)
+    print(f"Total immediate Batch(Lowest) available across configured profiles: {tot_b}")
 
 
 def cmd_deploy(args: argparse.Namespace) -> None:
@@ -130,7 +171,8 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 
     for gk in gpu_keys:
         p = profiles[gk]
-        group_name = f"{GROUP_PREFIX}{gk}"
+        suffix = f"{args.tag}-{gk}" if args.tag else gk
+        group_name = f"{GROUP_PREFIX}{suffix}"
         replicas = args.replicas if args.replicas is not None else p["default_replicas"]
         cost = p["lowest_cost_hr"]
         fallback_min_ths = round((cost * margin) / rev_th_hr_net, 1)
@@ -142,9 +184,9 @@ def cmd_deploy(args: argparse.Namespace) -> None:
                 print(f"[SKIP] {gk}: No matching GPU class found in SaladCloud org.")
                 continue
             gpu_class_id = matched["id"]
-            # Use live Lowest price from Salad API if returned
+            # Use live batch (Lowest) price from Salad API if returned
             for pr in matched.get("prices") or []:
-                if isinstance(pr, dict) and pr.get("priority") == "lowest" and pr.get("price"):
+                if isinstance(pr, dict) and pr.get("priority") in ("batch", "lowest") and pr.get("price"):
                     try:
                         cost = float(pr["price"])
                         fallback_min_ths = round((cost * margin) / rev_th_hr_net, 1)
@@ -170,14 +212,14 @@ def cmd_deploy(args: argparse.Namespace) -> None:
             "name": group_name,
             "display_name": f"Pearl Lowest - {p['display_name']}",
             "container": {
-                "image": image or "yourdockerhub/pearl-salad-miner:latest",
+                "image": image or "ghcr.io/akaharaimori/pearl-salad-miner:latest",
                 "resources": {
                     "cpu": p["recommended_cpu"],
                     "memory": p["recommended_memory_mb"],
                     "gpu_classes": [gpu_class_id],
                     "storage_amount": p["storage_bytes"],
                 },
-                "priority": "lowest",
+                "priority": "batch",
                 "environment_variables": env_vars,
             },
             "autostart_policy": not args.no_autostart,
@@ -215,7 +257,7 @@ def cmd_status(_args: argparse.Namespace) -> None:
         running = int(summary.get("running_count", 0))
         alloc = int(summary.get("allocating_count", 0)) + int(summary.get("creating_count", 0))
         reps = int(g.get("replicas", 0))
-        gk = name[len(GROUP_PREFIX):]
+        gk = name.split("-")[-1]
         unit_cost = profiles.get(gk, {}).get("lowest_cost_hr", 0.0)
         est_cost = running * unit_cost
         total_running += running
@@ -244,6 +286,10 @@ def cmd_start_stop(action: str) -> None:
             client.start_container_group(name)
             print(f"[STARTED] {name}")
         elif action == "stop":
+            st = (g.get("current_state") or {}).get("status", "")
+            if st in ("stopped", "pending"):
+                print(f"[SKIP STOP] {name} (status={st})")
+                continue
             client.stop_container_group(name)
             print(f"[STOPPED] {name}")
         elif action == "delete":
@@ -261,6 +307,7 @@ def main() -> None:
 
     sub.add_parser("list-gpu-classes", help="List live GPU class UUIDs from SaladCloud API")
     sub.add_parser("quotas", help="Show SaladCloud organization replica quotas")
+    sub.add_parser("avail", help="Show live Batch(Lowest)/Low/High GPU availability & ROI")
 
     p_dep = sub.add_parser("deploy", help="Deploy Lowest-priority Pearl container groups")
     p_dep.add_argument(
@@ -269,6 +316,7 @@ def main() -> None:
         help="Comma-separated GPU keys from config/gpu_profiles.json",
     )
     p_dep.add_argument("--replicas", type=int, default=None, help="Replicas per GPU group (default: profile value)")
+    p_dep.add_argument("--tag", default="", help="Optional tag prefix (e.g. v2 -> pearl-v2-rtx4090)")
     p_dep.add_argument("--no-autostart", action="store_true", help="Create stopped instead of auto-starting")
     p_dep.add_argument("--dry-run", action="store_true", help="Print payloads without calling SaladCloud API")
 
@@ -291,6 +339,8 @@ def main() -> None:
         cmd_list_gpu_classes(args)
     elif args.cmd == "quotas":
         cmd_quotas(args)
+    elif args.cmd == "avail":
+        cmd_avail(args)
     elif args.cmd == "deploy":
         cmd_deploy(args)
     elif args.cmd == "status":
