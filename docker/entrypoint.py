@@ -356,6 +356,8 @@ def build_miner_cmd(engine: str, worker: str) -> list[str]:
         cmd = [
             SRB_BIN,
             "--disable-cpu",
+            "--disable-gpu-amd",
+            "--disable-gpu-intel",
             "--algorithm", "pearlhash",
             "--pool", clean_pool,
             "--wallet", f"{POOL_WALLET}.{worker}",

@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 \
       ca-certificates \
       curl \
+      wget \
       tar \
       gzip \
       libgomp1 \

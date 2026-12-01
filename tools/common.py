@@ -182,7 +182,9 @@ class SaladClient:
         return http_json(self._proj_url("/containers"), method="POST", payload=body, headers=self._headers())
 
     def update_container_group(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
-        return http_json(self._proj_url(f"/containers/{name}"), method="PATCH", payload=body, headers=self._headers())
+        h = self._headers()
+        h["Content-Type"] = "application/merge-patch+json"
+        return http_json(self._proj_url(f"/containers/{name}"), method="PATCH", payload=body, headers=h)
 
     def start_container_group(self, name: str) -> dict[str, Any]:
         return http_json(self._proj_url(f"/containers/{name}/start"), method="POST", payload={}, headers=self._headers())
