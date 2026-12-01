@@ -1,0 +1,10 @@
+.env
+*.env.local
+logs/
+state/
+*.key
+*.pem
+wallet*.dat
+__pycache__/
+*.pyc
+.DS_Store
