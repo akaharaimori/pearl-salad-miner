@@ -165,6 +165,19 @@ def try_lock_memory_clock(gpu_name: str) -> None:
 
 
 def fetch_live_rev_per_th_hr() -> tuple[float | None, str]:
+    # Primary: Kryptex Pool PPS+ real difficulty-based payout rate (immune to short-term block-luck spikes!)
+    try:
+        kx = json.loads(http_get("https://pool.kryptex.com/prl/api/v1/pool/stats", timeout=12))
+        est_prl_h_day = float(kx.get("estimated_profit_day") or 0.0)
+        pchart = json.loads(http_get("https://pool.kryptex.com/api/v1/coin/prl/price/chart?time_range=day", timeout=12))
+        prl_price = float(pchart[-1]["price"]) if isinstance(pchart, list) and pchart else 0.0
+        if est_prl_h_day > 0 and prl_price > 0:
+            rev_day = (est_prl_h_day * 1e12) * prl_price
+            if 0.0001 < rev_day < 10.0:
+                return rev_day / 24.0, f"kryptex-pps (PRL=${prl_price:.3f}, ${rev_day:.4f}/TH/day)"
+    except Exception as e:
+        log(f"kryptex-pps fetch warning: {e}")
+
     try:
         html = http_get("https://hashrate.no/coins/PRL", timeout=12)
         text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))

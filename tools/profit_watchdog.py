@@ -30,6 +30,7 @@ from common import (  # noqa: E402
 )
 
 GROUP_PREFIX = "pearl-"
+_loss_streak: dict[str, int] = {}
 
 
 def run_cycle(
@@ -38,10 +39,11 @@ def run_cycle(
     dry_run: bool,
     auto_resume: bool,
 ) -> None:
-    net_factor = float(os.getenv("NET_PAYOUT_FACTOR", "0.98"))
-    eff = float(os.getenv("EXPECTED_EFFICIENCY", "0.88"))
-    stop_ratio = float(os.getenv("STOP_RATIO", "1.00"))
-    resume_ratio = float(os.getenv("RESUME_RATIO", "1.12"))
+    net_factor = float(os.getenv("NET_PAYOUT_FACTOR", "0.97"))
+    eff = float(os.getenv("EXPECTED_EFFICIENCY", "0.94"))
+    stop_ratio = float(os.getenv("STOP_RATIO", "0.96"))
+    resume_ratio = float(os.getenv("RESUME_RATIO", "1.08"))
+    stop_streak_req = int(os.getenv("STOP_STREAK_REQUIRED", "3"))
 
     m = fetch_live_pearl_metrics()
     rev_th_hr_net = m["rev_per_th_hr_gross"] * net_factor
@@ -68,7 +70,8 @@ def run_cycle(
         if not p:
             continue
         cost = p["lowest_cost_hr"]
-        est_rev_hr = p["std_ths"] * eff * rev_th_hr_net
+        ref_ths = float(p.get("krig_ths") or p["std_ths"])
+        est_rev_hr = ref_ths * eff * rev_th_hr_net
         ratio = est_rev_hr / cost
         g = group_map.get(name)
         status = (g.get("current_state") or {}).get("status", "simulated") if g else "simulated"
@@ -76,33 +79,44 @@ def run_cycle(
 
         decision = "KEEP"
         if ratio < stop_ratio and status in ("running", "deploying"):
-            decision = "STOP"
-            if not dry_run and client is not None:
-                client.stop_container_group(name)
-            msg = (
-                f"[KILL-SWITCH STOP] {name} stopped: est_rev=${est_rev_hr:.3f}/hr < cost=${cost:.3f}/hr "
-                f"(ratio={ratio:.2f}x < {stop_ratio:.2f}x, PRL=${m['prl_price_usd'] or 0:.3f})"
-            )
-            print("  " + msg)
-            send_webhook(msg)
-            actions.append({"group": name, "action": "STOP", "ratio": round(ratio, 3)})
-
-        elif auto_resume and ratio >= resume_ratio and status == "stopped":
-            decision = "START"
-            if not dry_run and client is not None:
-                client.start_container_group(name)
-            msg = (
-                f"[AUTO-RESUME] {name} started: est_rev=${est_rev_hr:.3f}/hr >= cost*resume "
-                f"(ratio={ratio:.2f}x >= {resume_ratio:.2f}x, PRL=${m['prl_price_usd'] or 0:.3f})"
-            )
-            print("  " + msg)
-            send_webhook(msg)
-            actions.append({"group": name, "action": "START", "ratio": round(ratio, 3)})
+            _loss_streak[name] = _loss_streak.get(name, 0) + 1
+            if _loss_streak[name] < stop_streak_req:
+                decision = f"WARN({_loss_streak[name]}/{stop_streak_req})"
+                print(
+                    f"  {name:20s} | status={status:9s} run={running_cnt:3d} | "
+                    f"est_rev=${est_rev_hr:.3f}/hr vs cost=${cost:.3f}/hr | ratio={ratio:.2f}x | {decision}"
+                )
+            else:
+                decision = "STOP"
+                if not dry_run and client is not None:
+                    client.stop_container_group(name)
+                _loss_streak[name] = 0
+                msg = (
+                    f"[KILL-SWITCH STOP] {name} stopped after {stop_streak_req} consecutive checks: "
+                    f"est_rev=${est_rev_hr:.3f}/hr < cost=${cost:.3f}/hr "
+                    f"(ratio={ratio:.2f}x < {stop_ratio:.2f}x, PRL=${m['prl_price_usd'] or 0:.3f})"
+                )
+                print("  " + msg)
+                send_webhook(msg)
+                actions.append({"group": name, "action": "STOP", "ratio": round(ratio, 3)})
         else:
-            print(
-                f"  {name:20s} | status={status:9s} run={running_cnt:3d} | "
-                f"est_rev=${est_rev_hr:.3f}/hr vs cost=${cost:.3f}/hr | ratio={ratio:.2f}x | {decision}"
-            )
+            _loss_streak[name] = 0
+            if auto_resume and ratio >= resume_ratio and status == "stopped":
+                decision = "START"
+                if not dry_run and client is not None:
+                    client.start_container_group(name)
+                msg = (
+                    f"[AUTO-RESUME] {name} started: est_rev=${est_rev_hr:.3f}/hr >= cost*resume "
+                    f"(ratio={ratio:.2f}x >= {resume_ratio:.2f}x, PRL=${m['prl_price_usd'] or 0:.3f})"
+                )
+                print("  " + msg)
+                send_webhook(msg)
+                actions.append({"group": name, "action": "START", "ratio": round(ratio, 3)})
+            else:
+                print(
+                    f"  {name:20s} | status={status:9s} run={running_cnt:3d} | "
+                    f"est_rev=${est_rev_hr:.3f}/hr vs cost=${cost:.3f}/hr | ratio={ratio:.2f}x | {decision}"
+                )
 
     append_jsonl(
         "watchdog.jsonl",

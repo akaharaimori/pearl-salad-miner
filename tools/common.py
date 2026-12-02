@@ -85,7 +85,9 @@ def http_text(url: str, timeout: int = 15) -> str:
 def fetch_live_pearl_metrics() -> dict[str, Any]:
     """
     Fetch live Pearl (PRL) price, network hashrate, and gross $/TH/day & $/TH/hr.
-    Combines Hashrate.no, WhatToMine, and NEAR 1Click token registry.
+    Primary: Kryptex Pool PPS+ real difficulty-based `estimated_profit_day` x live PRL price
+             (immune to short-term block-time luck spikes that distort hashrate.no).
+    Fallback: Hashrate.no, then WhatToMine + NEAR 1Click.
     """
     result: dict[str, Any] = {
         "prl_price_usd": None,
@@ -95,24 +97,42 @@ def fetch_live_pearl_metrics() -> dict[str, Any]:
         "source": None,
     }
 
-    # Primary: Hashrate.no live page
+    # Primary: Kryptex Pool real PPS+ payout rate (PRL/H/day) x Kryptex live PRL USD price
     try:
-        html = http_text("https://hashrate.no/coins/PRL", timeout=15)
-        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
-        mp = re.search(r"Price\s*Up to date\s*\$([0-9.]+)", text)
-        mr = re.search(r"Est\.\s*Revenue\s*Up to date\s*\$([0-9.]+)", text)
-        mh = re.search(r"Hashrate\s*([0-9.]+)\s*Eh/s", text, re.I)
-        if mr:
-            rev_day = float(mr.group(1))
-            result["rev_per_th_day_gross"] = rev_day
+        kx = http_json("https://pool.kryptex.com/prl/api/v1/pool/stats", timeout=12)
+        est_prl_h_day = float(kx.get("estimated_profit_day") or 0.0)
+        nh_eh = float(kx.get("net_hashrate") or 0.0) / 1e18
+        pchart = http_json("https://pool.kryptex.com/api/v1/coin/prl/price/chart?time_range=day", timeout=12)
+        prl_price = float(pchart[-1]["price"]) if isinstance(pchart, list) and pchart else 0.0
+        if est_prl_h_day > 0 and prl_price > 0:
+            rev_day = (est_prl_h_day * 1e12) * prl_price
+            result["prl_price_usd"] = round(prl_price, 4)
+            result["rev_per_th_day_gross"] = round(rev_day, 5)
             result["rev_per_th_hr_gross"] = rev_day / 24.0
-            result["source"] = "hashrate.no"
-        if mp:
-            result["prl_price_usd"] = float(mp.group(1))
-        if mh:
-            result["nethash_ehs"] = float(mh.group(1))
+            result["nethash_ehs"] = round(nh_eh, 2) if nh_eh > 0 else None
+            result["source"] = "kryptex-pps"
     except Exception:
         pass
+
+    # Fallback 1: Hashrate.no live page
+    if result["rev_per_th_hr_gross"] is None:
+        try:
+            html = http_text("https://hashrate.no/coins/PRL", timeout=15)
+            text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+            mp = re.search(r"Price\s*Up to date\s*\$([0-9.]+)", text)
+            mr = re.search(r"Est\.\s*Revenue\s*Up to date\s*\$([0-9.]+)", text)
+            mh = re.search(r"Hashrate\s*([0-9.]+)\s*Eh/s", text, re.I)
+            if mr:
+                rev_day = float(mr.group(1))
+                result["rev_per_th_day_gross"] = rev_day
+                result["rev_per_th_hr_gross"] = rev_day / 24.0
+                result["source"] = "hashrate.no"
+            if mp:
+                result["prl_price_usd"] = float(mp.group(1))
+            if mh:
+                result["nethash_ehs"] = float(mh.group(1))
+        except Exception:
+            pass
 
     # Fallback / cross-check: WhatToMine + 1Click
     if result["rev_per_th_hr_gross"] is None:

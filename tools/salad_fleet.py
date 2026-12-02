@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
+    ROOT_DIR,
     SaladClient,
     fetch_live_pearl_metrics,
     http_json,
@@ -274,6 +275,47 @@ def cmd_scale(args: argparse.Namespace) -> None:
     print(f"Scaled {name} -> replicas={res.get('replicas', args.replicas)}")
 
 
+def update_env_keys(updates: dict[str, str]) -> None:
+    env_path = ROOT_DIR / ".env"
+    if not env_path.exists():
+        return
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    seen = set()
+    new_lines = []
+    for ln in lines:
+        s = ln.strip()
+        if s and not s.startswith("#") and "=" in ln:
+            k = ln.split("=", 1)[0].strip()
+            if k in updates:
+                new_lines.append(f"{k}={updates[k]}")
+                seen.add(k)
+                continue
+        new_lines.append(ln)
+    for k, v in updates.items():
+        if k not in seen:
+            new_lines.append(f"{k}={v}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def cmd_set_wallet(args: argparse.Namespace) -> None:
+    """Update POOL_WALLET (and optional POOL_URL) in .env and PATCH all live groups in-place."""
+    updates = {"POOL_WALLET": args.wallet.strip()}
+    if args.pool_url:
+        updates["POOL_URL"] = args.pool_url.strip()
+    update_env_keys(updates)
+    client = SaladClient()
+    groups = [g for g in client.list_container_groups() if (g.get("name") or "").startswith(GROUP_PREFIX)]
+    patched = 0
+    for g in groups:
+        name = g["name"]
+        cur_env = dict((g.get("container") or {}).get("environment_variables") or {})
+        cur_env.update(updates)
+        client.update_container_group(name, {"container": {"environment_variables": cur_env}})
+        print(f"[PATCHED] {name} -> POOL_WALLET={updates['POOL_WALLET']}")
+        patched += 1
+    print(f"Updated .env and patched {patched} group(s) in-place (zero rebuild).")
+
+
 def cmd_start_stop(action: str) -> None:
     client = SaladClient()
     groups = [g for g in client.list_container_groups() if (g.get("name") or "").startswith(GROUP_PREFIX)]
@@ -283,6 +325,10 @@ def cmd_start_stop(action: str) -> None:
     for g in groups:
         name = g["name"]
         if action == "start":
+            st = (g.get("current_state") or {}).get("status", "")
+            if st != "stopped":
+                print(f"[SKIP START] {name} (status={st})")
+                continue
             client.start_container_group(name)
             print(f"[STARTED] {name}")
         elif action == "stop":
@@ -326,6 +372,10 @@ def main() -> None:
     p_sc.add_argument("--gpu", required=True, help="GPU key (e.g. rtx4070ti) or full group name")
     p_sc.add_argument("--replicas", type=int, required=True, help="New replica count (0-500)")
 
+    p_sw = sub.add_parser("set-wallet", help="Switch POOL_WALLET (e.g. prl1p... or krx...) in-place without rebuild")
+    p_sw.add_argument("--wallet", required=True, help="New POOL_WALLET (prl1p... or krxXXXXXX or email)")
+    p_sw.add_argument("--pool-url", default="", help="Optional new POOL_URL")
+
     sub.add_parser("start-all", help="Start all pearl-* container groups")
     sub.add_parser("stop-all", help="Stop all pearl-* container groups")
 
@@ -347,6 +397,8 @@ def main() -> None:
         cmd_status(args)
     elif args.cmd == "scale":
         cmd_scale(args)
+    elif args.cmd == "set-wallet":
+        cmd_set_wallet(args)
     elif args.cmd == "start-all":
         cmd_start_stop("start")
     elif args.cmd == "stop-all":
